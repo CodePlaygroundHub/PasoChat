@@ -1,21 +1,44 @@
 import axios from "axios";
 
-const ML_SERVICE_URL = process.env.ML_SERVICE_URL;
+const DEFAULT_TIMEOUT_MS = 60000;
+
+export const requestMessageAnalysis = async (text) => {
+  const url = process.env.ML_SERVICE_URL;
+
+  if (!url) {
+    throw new Error("ML_SERVICE_URL is not configured");
+  }
+
+  const response = await axios.post(
+    url,
+    { text },
+    { timeout: DEFAULT_TIMEOUT_MS }
+  );
+
+  const data = response?.data;
+
+  if (
+    !data ||
+    typeof data.toxic_score !== "number" ||
+    !Number.isFinite(data.toxic_score) ||
+    typeof data.spam_score !== "number" ||
+    !Number.isFinite(data.spam_score)
+  ) {
+    throw new Error("Invalid ML service response");
+  }
+
+  return data;
+};
 
 const analyzeMessage = async (text) => {
   try {
-    console.log("Calling ML:", ML_SERVICE_URL);
+    console.log("Calling ML:", process.env.ML_SERVICE_URL);
 
-    const response = await axios.post(
-      ML_SERVICE_URL,
-      { text },
-      { timeout: 60000 }
-    );
+    const data = await requestMessageAnalysis(text);
 
-    console.log("ML RESPONSE:", response.data);
+    console.log("ML RESPONSE:", data);
 
-    return response.data;
-
+    return data;
   } catch (error) {
     console.error("FULL ML ERROR:", error);
     return {
