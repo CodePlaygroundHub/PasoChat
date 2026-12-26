@@ -78,6 +78,8 @@ describe("moderationAgent", () => {
     expect(instructions).toMatch(/empty report history/i);
     expect(instructions).toMatch(/strictly separate from past reports/i);
     expect(instructions).toMatch(/never claim that the current message was previously reported or previously removed/i);
+    expect(instructions).toMatch(/all four fields are required/i);
+    expect(instructions).toMatch(/"confidence":\s*0\.4/);
   });
 
   describe("moderationRecommendationSchema", () => {

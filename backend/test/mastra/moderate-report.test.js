@@ -19,6 +19,9 @@ const { default: Report } = await import("../../src/models/report.model.js");
 const { moderateReportWorkflow } = await import(
   "../../src/mastra/workflows/moderate-report.js"
 );
+const { moderationAgent } = await import(
+  "../../src/mastra/agents/moderation-agent.js"
+);
 
 const buildGroqChatResponse = (payload) =>
   new Response(
@@ -42,6 +45,22 @@ const buildGroqChatResponse = (payload) =>
     }),
     { status: 200, headers: { "Content-Type": "application/json" } }
   );
+
+const buildGroqErrorResponse = (status, body) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+
+const buildJsonValidateFailedResponse = () =>
+  buildGroqErrorResponse(400, {
+    error: {
+      message:
+        "Failed to validate JSON. Please adjust your prompt. See 'failed_generation' for more details.",
+      type: "invalid_request_error",
+      code: "json_validate_failed",
+    },
+  });
 
 const createUsers = async () => {
   const reporter = await User.create({
@@ -512,9 +531,18 @@ describe("moderateReportWorkflow", () => {
     });
 
     jest.spyOn(console, "error").mockImplementation(() => {});
-    jest
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchSpy = jest
       .spyOn(globalThis, "fetch")
       .mockRejectedValueOnce(new Error("Groq outage"))
+      .mockResolvedValueOnce(
+        buildGroqChatResponse({
+          recommendation: "invalid_action",
+          severity: "extreme",
+          reasons: [],
+          confidence: 5,
+        })
+      )
       .mockResolvedValueOnce(
         buildGroqChatResponse({
           recommendation: "invalid_action",
@@ -525,7 +553,10 @@ describe("moderateReportWorkflow", () => {
       );
 
     const failRes = await runWorkflow(report._id.toString());
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
     const invalidRes = await runWorkflow(report._id.toString());
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
 
     for (const res of [failRes, invalidRes]) {
       expect(res.result).toEqual({
@@ -535,6 +566,118 @@ describe("moderateReportWorkflow", () => {
       });
       expect(res.result.recommendation).toBeUndefined();
     }
+  });
+
+  it("retries once on Groq json_validate_failed and succeeds on the second attempt", async () => {
+    const { reporter, reported } = await createUsers();
+    const message = await Message.create({
+      senderId: reported._id,
+      receiverId: reporter._id,
+      text: "Suspicious promo message",
+    });
+    const report = await Report.create({
+      reporter: reporter._id,
+      reportedUser: reported._id,
+      reportedMessage: message._id,
+      reason: "Spam",
+    });
+
+    const validOutput = {
+      recommendation: "delete_message",
+      severity: "high",
+      reasons: ["High spam score on the current message."],
+      confidence: 0.87,
+    };
+
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchSpy = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(buildJsonValidateFailedResponse())
+      .mockResolvedValueOnce(buildGroqChatResponse(validOutput));
+
+    const res = await runWorkflow(report._id.toString());
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(res.result.status).toBe("ok");
+    expect(res.result.recommendation).toEqual(validOutput);
+  });
+
+  it("retries once when schema validation fails twice and returns llm_error", async () => {
+    const { reporter, reported } = await createUsers();
+    const message = await Message.create({
+      senderId: reported._id,
+      receiverId: reporter._id,
+      text: "Suspicious promo message",
+    });
+    const report = await Report.create({
+      reporter: reporter._id,
+      reportedUser: reported._id,
+      reportedMessage: message._id,
+      reason: "Spam",
+    });
+
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const fetchSpy = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(buildJsonValidateFailedResponse())
+      .mockResolvedValueOnce(buildJsonValidateFailedResponse());
+
+    const res = await runWorkflow(report._id.toString());
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(res.result).toEqual({
+      status: "llm_error",
+      reportId: report._id.toString(),
+      error: "Moderation recommendation unavailable",
+    });
+    expect(res.result.recommendation).toBeUndefined();
+  });
+
+  it("does not retry on 401 or 429 errors", async () => {
+    const { reporter, reported } = await createUsers();
+    const message = await Message.create({
+      senderId: reported._id,
+      receiverId: reporter._id,
+      text: "Suspicious promo message",
+    });
+    const report = await Report.create({
+      reporter: reporter._id,
+      reportedUser: reported._id,
+      reportedMessage: message._id,
+      reason: "Spam",
+    });
+
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchSpy = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        buildGroqErrorResponse(401, {
+          error: { message: "Invalid API Key", type: "invalid_request_error" },
+        })
+      );
+
+    const generateSpy = jest.spyOn(moderationAgent, "generate");
+
+    const authRes = await runWorkflow(report._id.toString());
+    expect(generateSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(authRes.result.status).toBe("llm_error");
+    expect(authRes.result.recommendation).toBeUndefined();
+
+    // Mock generate directly for 429 because @mastra/core internally retries
+    // HTTP 429 via p-retry regardless of maxRetries: 0.
+    const rateLimitError = new Error("Rate limit exceeded");
+    rateLimitError.statusCode = 429;
+    generateSpy.mockRejectedValueOnce(rateLimitError);
+
+    const rateRes = await runWorkflow(report._id.toString());
+    expect(generateSpy).toHaveBeenCalledTimes(2);
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(rateRes.result.status).toBe("llm_error");
+    expect(rateRes.result.recommendation).toBeUndefined();
   });
 });
 

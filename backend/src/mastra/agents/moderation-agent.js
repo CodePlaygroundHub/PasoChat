@@ -38,11 +38,19 @@ Recommendation guidance:
 - "delete_message": Only when a reported message exists and clearly violates rules (e.g., severe toxicity or spam), without clearly warranting a full account ban.
 - "ban_user": Reserved for severe or repeated substantiated violations (e.g., prior confirmed actions combined with serious current misconduct).
 
-Return a valid JSON object matching the required schema with:
+Return a valid JSON object matching the required schema. All four fields are REQUIRED on every response — never omit any field (including "confidence"):
 - recommendation: one of "dismiss", "review", "delete_message", "ban_user"
 - severity: one of "low", "medium", "high"
 - reasons: 1 to 5 concise, factual explanations
-- confidence: a number between 0 and 1`;
+- confidence: a number between 0 and 1
+
+Example of a complete valid JSON response:
+{
+  "recommendation": "review",
+  "severity": "medium",
+  "reasons": ["ML scores were unavailable, so toxicity and spam risk are unknown."],
+  "confidence": 0.4
+}`;
 
 export const moderationAgent = new Agent({
   id: "moderation-agent",

@@ -13,8 +13,38 @@ import { getUserReportHistoryTool } from "../tools/get-user-report-history.js";
 
 const MAX_REASON_LENGTH = 300;
 const MAX_MESSAGE_TEXT_LENGTH = 2000;
+const MAX_LLM_ATTEMPTS = 2;
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
 const EMAIL_REGEX = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+
+const NON_RETRYABLE_STATUS_CODES = new Set([401, 403, 429]);
+
+const isRetryableValidationError = (error) => {
+  let current = error;
+  let sawValidationError = false;
+
+  for (let depth = 0; depth < 5 && current; depth++) {
+    if (NON_RETRYABLE_STATUS_CODES.has(current.statusCode)) {
+      return false;
+    }
+
+    if (
+      current.isSchemaValidationError === true ||
+      current.id === "STRUCTURED_OUTPUT_SCHEMA_VALIDATION_FAILED" ||
+      current.data?.error?.code === "json_validate_failed" ||
+      (typeof current.responseBody === "string" &&
+        current.responseBody.includes("json_validate_failed")) ||
+      (typeof current.message === "string" &&
+        current.message.includes("json_validate_failed"))
+    ) {
+      sawValidationError = true;
+    }
+
+    current = current.cause;
+  }
+
+  return sawValidationError;
+};
 
 const messageStatusSchema = z.enum([
   "present_text",
@@ -392,20 +422,46 @@ const generateRecommendationStep = createStep({
     };
 
     let modelRecommendation;
-    try {
-      const response = await moderationAgent.generate(
-        JSON.stringify(promptPayload),
-        { structuredOutput: moderationStructuredOutput }
-      );
+    let lastError;
 
-      const parsed = moderationRecommendationSchema.safeParse(response?.object);
-      if (!parsed.success) {
-        throw new Error("Invalid moderation recommendation output");
+    for (let attempt = 1; attempt <= MAX_LLM_ATTEMPTS; attempt++) {
+      try {
+        const response = await moderationAgent.generate(
+          JSON.stringify(promptPayload),
+          { structuredOutput: moderationStructuredOutput }
+        );
+
+        const parsed = moderationRecommendationSchema.safeParse(
+          response?.object
+        );
+        if (!parsed.success) {
+          const validationError = new Error(
+            "Invalid moderation recommendation output"
+          );
+          validationError.isSchemaValidationError = true;
+          throw validationError;
+        }
+
+        modelRecommendation = parsed.data;
+        break;
+      } catch (error) {
+        lastError = error;
+        const shouldRetry =
+          attempt < MAX_LLM_ATTEMPTS && isRetryableValidationError(error);
+
+        if (!shouldRetry) {
+          break;
+        }
+
+        console.warn(
+          `Moderation agent validation failed on attempt ${attempt}, retrying once:`,
+          error.message
+        );
       }
+    }
 
-      modelRecommendation = parsed.data;
-    } catch (error) {
-      console.error("Moderation agent failed:", error.message);
+    if (!modelRecommendation) {
+      console.error("Moderation agent failed:", lastError?.message);
       return bail({
         status: "llm_error",
         reportId,
