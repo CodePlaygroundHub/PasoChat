@@ -17,6 +17,11 @@ jest.unstable_mockModule("../../src/lib/mlService.js", () => ({
     spam_score: 0.02,
     smart_replies: ["Thanks!", "Got it!"],
   })),
+  requestMessageAnalysis: jest.fn(async () => ({
+    toxic_score: 0.05,
+    spam_score: 0.02,
+    smart_replies: ["Thanks!", "Got it!"],
+  })),
 }));
 
 import request from "supertest";

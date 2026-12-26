@@ -26,3 +26,12 @@ export const gifRateLimiter = rateLimit({
   },
   skip: () => process.env.NODE_ENV === "test",
 });
+
+export const reportAnalyzeLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 10, // max 10 report analysis requests per IP per minute
+  message: {
+    message: "Too many report analysis requests. Please try again shortly.",
+  },
+  skip: () => process.env.NODE_ENV === "test",
+});
