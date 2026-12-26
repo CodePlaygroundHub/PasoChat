@@ -1,6 +1,7 @@
 import Report from "../models/report.model.js";
 import Message from "../models/message.model.js";
 import User from "../models/user.model.js";
+import { moderateReportWorkflow } from "../mastra/workflows/moderate-report.js";
 
 // USER SIDE — Create Report
 
@@ -118,6 +119,19 @@ export const deleteReportedMessage = async (req, res) => {
       });
     }
 
+    const message = await Message.findById(report.reportedMessage)
+      .select("senderId")
+      .lean();
+
+    if (message?.senderId) {
+      await Report.updateMany(
+        { reportedMessage: report.reportedMessage },
+        { $set: { deletedMessageSender: message.senderId } }
+      );
+
+      report.deletedMessageSender = message.senderId;
+    }
+
     await Message.findByIdAndDelete(report.reportedMessage);
 
     report.status = "resolved";
@@ -189,5 +203,78 @@ export const deleteReport = async (req, res) => {
   } catch (error) {
     console.error("Delete report error:", error.message);
     res.status(500).json({ message: "Internal Server Error" });
+  }
+};
+
+// ADMIN — AI Moderation Analysis (Read-Only Recommendation)
+export const analyzeReport = async (req, res) => {
+  try {
+    const run = await moderateReportWorkflow.createRun();
+    const runResult = await run.start({
+      inputData: { reportId: req.params.id },
+    });
+
+    if (
+      !runResult ||
+      (runResult.status !== "success" && runResult.status !== "bailed") ||
+      !runResult.result
+    ) {
+      console.error("Analyze report workflow did not complete cleanly");
+      return res.status(500).json({ message: "Internal Server Error" });
+    }
+
+    const result = runResult.result;
+
+    switch (result.status) {
+      case "invalid_id":
+        return res.status(400).json({ message: "Invalid report ID format" });
+      case "not_found":
+        return res.status(404).json({ message: "Report not found" });
+      case "llm_error":
+        return res
+          .status(502)
+          .json({ message: "Moderation recommendation unavailable" });
+      case "database_error":
+        return res.status(500).json({ message: "Failed to load report" });
+      case "ok": {
+        if (
+          !result.mlAnalysis ||
+          !result.reportHistory ||
+          !result.recommendation
+        ) {
+          return res.status(500).json({ message: "Internal Server Error" });
+        }
+
+        return res.status(200).json({
+          reportId: result.reportId,
+          hasReportedMessage: result.hasReportedMessage,
+          messageStatus: result.messageStatus,
+          mlAnalysis: {
+            available: result.mlAnalysis.available,
+            toxicScore: result.mlAnalysis.toxicScore,
+            spamScore: result.mlAnalysis.spamScore,
+          },
+          reportHistory: {
+            available: result.reportHistory.available,
+            totalReports: result.reportHistory.totalReports,
+            countsByStatus: result.reportHistory.countsByStatus,
+            countsByAction: result.reportHistory.countsByAction,
+            recentReports: result.reportHistory.recentReports,
+          },
+          recommendation: {
+            recommendation: result.recommendation.recommendation,
+            severity: result.recommendation.severity,
+            reasons: result.recommendation.reasons,
+            confidence: result.recommendation.confidence,
+          },
+          guardrailsApplied: result.guardrailsApplied,
+        });
+      }
+      default:
+        return res.status(500).json({ message: "Internal Server Error" });
+    }
+  } catch (error) {
+    console.error("Analyze report error:", error.message);
+    return res.status(500).json({ message: "Internal Server Error" });
   }
 };
