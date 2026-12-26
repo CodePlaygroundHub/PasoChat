@@ -3,11 +3,11 @@ import mongoose from "mongoose";
 import { z } from "zod";
 import Message from "../../models/message.model.js";
 import Report from "../../models/report.model.js";
+import { sanitizeText } from "../utils/sanitize.js";
 
 const MAX_RECENT_REPORTS = 10;
 const MAX_REASON_LENGTH = 300;
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
-const EMAIL_REGEX = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
 const statusSchema = z.enum(["pending", "reviewed", "resolved", "rejected"]);
 const actionSchema = z.enum(["none", "message_deleted", "user_banned"]);
@@ -20,14 +20,6 @@ const unavailableResult = (error) => ({
   recentReports: null,
   error,
 });
-
-const sanitizeReason = (reason) => {
-  if (typeof reason !== "string") {
-    return "";
-  }
-
-  return reason.replace(EMAIL_REGEX, "[redacted-email]").slice(0, MAX_REASON_LENGTH);
-};
 
 const toObjectIdOrNull = (id) => {
   if (id === null || id === undefined) {
@@ -113,7 +105,13 @@ export const getUserReportHistoryTool = createTool({
         .lean();
       const userMessageIds = userMessages.map((msg) => msg._id);
 
-      const orConditions = [{ reportedUser: targetUserObjectId }];
+      const orConditions = [
+        { reportedUser: targetUserObjectId },
+        {
+          reportedUser: null,
+          deletedMessageSender: targetUserObjectId,
+        },
+      ];
       if (userMessageIds.length > 0) {
         orConditions.push({
           reportedUser: null,
@@ -129,10 +127,28 @@ export const getUserReportHistoryTool = createTool({
       const [result] = await Report.aggregate([
         { $match: matchFilter },
         {
+          $addFields: {
+            effectiveAction: {
+              $cond: [
+                {
+                  $and: [
+                    { $eq: ["$actionTaken", "message_deleted"] },
+                    { $ne: ["$deletedMessageSender", targetUserObjectId] },
+                  ],
+                },
+                "none",
+                "$actionTaken",
+              ],
+            },
+          },
+        },
+        {
           $facet: {
             total: [{ $count: "count" }],
             byStatus: [{ $group: { _id: "$status", count: { $sum: 1 } } }],
-            byAction: [{ $group: { _id: "$actionTaken", count: { $sum: 1 } } }],
+            byAction: [
+              { $group: { _id: "$effectiveAction", count: { $sum: 1 } } },
+            ],
             recent: [
               { $sort: { createdAt: -1 } },
               { $limit: MAX_RECENT_REPORTS },
@@ -141,7 +157,7 @@ export const getUserReportHistoryTool = createTool({
                   _id: 0,
                   reason: 1,
                   status: 1,
-                  actionTaken: 1,
+                  actionTaken: "$effectiveAction",
                   date: "$createdAt",
                 },
               },
@@ -174,7 +190,7 @@ export const getUserReportHistoryTool = createTool({
       }
 
       const recentReports = (result?.recent || []).map((doc) => ({
-        reason: sanitizeReason(doc.reason),
+        reason: sanitizeText(doc.reason, MAX_REASON_LENGTH),
         status: doc.status,
         actionTaken: doc.actionTaken,
         date: doc.date ? new Date(doc.date).toISOString() : null,

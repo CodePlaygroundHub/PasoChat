@@ -119,6 +119,19 @@ export const deleteReportedMessage = async (req, res) => {
       });
     }
 
+    const message = await Message.findById(report.reportedMessage)
+      .select("senderId")
+      .lean();
+
+    if (message?.senderId) {
+      await Report.updateMany(
+        { reportedMessage: report.reportedMessage },
+        { $set: { deletedMessageSender: message.senderId } }
+      );
+
+      report.deletedMessageSender = message.senderId;
+    }
+
     await Message.findByIdAndDelete(report.reportedMessage);
 
     report.status = "resolved";

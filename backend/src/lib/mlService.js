@@ -2,7 +2,7 @@ import axios from "axios";
 
 const DEFAULT_TIMEOUT_MS = 60000;
 
-export const requestMessageAnalysis = async (text) => {
+const postToMlService = async (text) => {
   const url = process.env.ML_SERVICE_URL;
 
   if (!url) {
@@ -15,7 +15,11 @@ export const requestMessageAnalysis = async (text) => {
     { timeout: DEFAULT_TIMEOUT_MS }
   );
 
-  const data = response?.data;
+  return response?.data;
+};
+
+export const requestMessageAnalysis = async (text) => {
+  const data = await postToMlService(text);
 
   if (
     !data ||
@@ -34,7 +38,7 @@ const analyzeMessage = async (text) => {
   try {
     console.log("Calling ML:", process.env.ML_SERVICE_URL);
 
-    const data = await requestMessageAnalysis(text);
+    const data = await postToMlService(text);
 
     console.log("ML RESPONSE:", data);
 

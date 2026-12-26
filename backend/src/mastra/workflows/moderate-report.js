@@ -10,12 +10,15 @@ import {
 } from "../agents/moderation-agent.js";
 import { analyzeMessageTool } from "../tools/analyze-message.js";
 import { getUserReportHistoryTool } from "../tools/get-user-report-history.js";
+import {
+  sanitizeText,
+  sanitizeTextWithTruncation,
+} from "../utils/sanitize.js";
 
 const MAX_REASON_LENGTH = 300;
 const MAX_MESSAGE_TEXT_LENGTH = 2000;
 const MAX_LLM_ATTEMPTS = 2;
 const OBJECT_ID_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
-const EMAIL_REGEX = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 
 const NON_RETRYABLE_STATUS_CODES = new Set([401, 403, 429]);
 
@@ -136,6 +139,7 @@ const loadedReportSchema = z.object({
   hasExistingMessage: z.boolean(),
   messageStatus: messageStatusSchema,
   messageText: z.string().nullable(),
+  messageTruncated: z.boolean(),
   hasUnseenMedia: unseenMediaSchema,
   senderMismatch: z.boolean(),
 });
@@ -144,14 +148,6 @@ const evidenceSchema = loadedReportSchema.extend({
   mlAnalysis: mlAnalysisSchema,
   reportHistory: reportHistorySchema,
 });
-
-const sanitizeText = (value, maxLength) => {
-  if (typeof value !== "string") {
-    return "";
-  }
-
-  return value.replace(EMAIL_REGEX, "[redacted-email]").slice(0, maxLength);
-};
 
 const unavailableHistory = (error) => ({
   available: false,
@@ -216,6 +212,7 @@ const loadReportStep = createStep({
           hasExistingMessage: false,
           messageStatus: "none",
           messageText: null,
+          messageTruncated: false,
           hasUnseenMedia: { image: false, audio: false, file: false },
           senderMismatch: false,
         };
@@ -234,6 +231,7 @@ const loadReportStep = createStep({
           hasExistingMessage: false,
           messageStatus: "deleted",
           messageText: null,
+          messageTruncated: false,
           hasUnseenMedia: { image: false, audio: false, file: false },
           senderMismatch: false,
         };
@@ -252,6 +250,7 @@ const loadReportStep = createStep({
           hasExistingMessage: true,
           messageStatus: "sender_mismatch",
           messageText: null,
+          messageTruncated: false,
           hasUnseenMedia: { image: false, audio: false, file: false },
           senderMismatch: true,
         };
@@ -276,10 +275,16 @@ const loadReportStep = createStep({
           hasExistingMessage: true,
           messageStatus: "present_no_text",
           messageText: null,
+          messageTruncated: false,
           hasUnseenMedia,
           senderMismatch: false,
         };
       }
+
+      const sanitizedMessage = sanitizeTextWithTruncation(
+        trimmedText,
+        MAX_MESSAGE_TEXT_LENGTH
+      );
 
       return {
         reportId,
@@ -288,7 +293,8 @@ const loadReportStep = createStep({
         reportReason,
         hasExistingMessage: true,
         messageStatus: hasAnyMedia ? "present_with_unseen_media" : "present_text",
-        messageText: sanitizeText(trimmedText, MAX_MESSAGE_TEXT_LENGTH),
+        messageText: sanitizedMessage.text,
+        messageTruncated: sanitizedMessage.truncated,
         hasUnseenMedia,
         senderMismatch: false,
       };
@@ -395,6 +401,7 @@ const generateRecommendationStep = createStep({
       hasExistingMessage,
       messageStatus,
       messageText,
+      messageTruncated,
       hasUnseenMedia,
       senderMismatch,
       mlAnalysis,
@@ -500,6 +507,13 @@ const generateRecommendationStep = createStep({
       guardrailsApplied.push("unseen_content");
       guardrailReasons.push(
         "The reported message contains content the AI cannot inspect (image, audio, file, or no text), so human review is required."
+      );
+    }
+
+    if (messageTruncated) {
+      guardrailsApplied.push("truncated_content");
+      guardrailReasons.push(
+        "The reported message text was truncated before analysis, so not all content was inspected and human review is required."
       );
     }
 

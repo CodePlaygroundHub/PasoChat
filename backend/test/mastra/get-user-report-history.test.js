@@ -119,6 +119,7 @@ describe("getUserReportHistoryTool", () => {
     const currentMessageOnlyReport = await Report.create({
       reporter: reporter._id,
       reportedMessage: msg2._id,
+      deletedMessageSender: target._id,
       reason: longReason,
       status: "resolved",
       actionTaken: "message_deleted",
@@ -261,6 +262,103 @@ describe("getUserReportHistoryTool", () => {
       "Failed to fetch report history:",
       "Simulated database failure"
     );
+  });
+
+  it("handles a long historical reason without '@' and redacts an email crossing the 300-char cut", async () => {
+    const { reporter, target } = await createUsers();
+
+    await Report.create({
+      reporter: reporter._id,
+      reportedUser: target._id,
+      reason: "a".repeat(50000),
+      status: "pending",
+      actionTaken: "none",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+
+    await Report.create({
+      reporter: reporter._id,
+      reportedUser: target._id,
+      reason: `${"h".repeat(294)} history@example.org`,
+      status: "pending",
+      actionTaken: "none",
+      createdAt: new Date("2026-01-02T00:00:00.000Z"),
+    });
+
+    const result = await getUserReportHistoryTool.execute({
+      reportedUserId: target._id.toString(),
+    });
+
+    expect(result.available).toBe(true);
+    expect(result.recentReports).toHaveLength(2);
+
+    const crossingReason = result.recentReports[0].reason;
+    expect(crossingReason.length).toBe(300);
+    expect(crossingReason).not.toContain("history");
+    expect(crossingReason).not.toContain("example.org");
+    expect(crossingReason).not.toContain("@");
+    expect(crossingReason).toBe(`${"h".repeat(294)} [reda`);
+
+    const longNoAtReason = result.recentReports[1].reason;
+    expect(longNoAtReason).toBe("a".repeat(300));
+  });
+
+  it("includes message-only deletedMessageSender reports and treats message_deleted as none when sender does not match", async () => {
+    const { reporter, target, other } = await createUsers();
+
+    // Message-only report where deletedMessageSender matches target -> included & message_deleted counted
+    await Report.create({
+      reporter: reporter._id,
+      deletedMessageSender: target._id,
+      reason: "Deleted message sent by target",
+      status: "resolved",
+      actionTaken: "message_deleted",
+      createdAt: new Date("2026-01-03T00:00:00.000Z"),
+    });
+
+    // Direct report on target where deletedMessageSender is someone else -> action treated as none
+    await Report.create({
+      reporter: reporter._id,
+      reportedUser: target._id,
+      deletedMessageSender: other._id,
+      reason: "Wrongly linked deleted message",
+      status: "resolved",
+      actionTaken: "message_deleted",
+      createdAt: new Date("2026-01-02T00:00:00.000Z"),
+    });
+
+    // Legacy direct report with message_deleted and no deletedMessageSender -> action treated as none
+    await Report.create({
+      reporter: reporter._id,
+      reportedUser: target._id,
+      reason: "Legacy deleted message report",
+      status: "resolved",
+      actionTaken: "message_deleted",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+
+    const result = await getUserReportHistoryTool.execute({
+      reportedUserId: target._id.toString(),
+    });
+
+    expect(result.available).toBe(true);
+    expect(result.totalReports).toBe(3);
+    expect(result.countsByStatus).toEqual({
+      pending: 0,
+      reviewed: 0,
+      resolved: 3,
+      rejected: 0,
+    });
+    expect(result.countsByAction).toEqual({
+      none: 2,
+      message_deleted: 1,
+      user_banned: 0,
+    });
+    expect(result.recentReports.map((r) => r.actionTaken)).toEqual([
+      "message_deleted",
+      "none",
+      "none",
+    ]);
   });
 });
 

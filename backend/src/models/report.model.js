@@ -18,6 +18,11 @@ const reportSchema = new mongoose.Schema(
       ref: "Message",
     },
 
+    deletedMessageSender: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+    },
+
     reason: {
       type: String,
       required: true,

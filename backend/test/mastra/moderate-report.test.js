@@ -679,5 +679,109 @@ describe("moderateReportWorkflow", () => {
     expect(rateRes.result.status).toBe("llm_error");
     expect(rateRes.result.recommendation).toBeUndefined();
   });
+
+  it("handles a long current reason without '@' and redacts an email crossing the 300-char cut", async () => {
+    const { reporter, reported } = await createUsers();
+    const message = await Message.create({
+      senderId: reported._id,
+      receiverId: reporter._id,
+      text: "Normal message",
+    });
+    const noAtReport = await Report.create({
+      reporter: reporter._id,
+      reportedUser: reported._id,
+      reportedMessage: message._id,
+      reason: "r".repeat(50000),
+    });
+    const crossingReport = await Report.create({
+      reporter: reporter._id,
+      reportedUser: reported._id,
+      reportedMessage: message._id,
+      reason: `${"c".repeat(294)} victim@example.org`,
+    });
+
+    const fetchSpy = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        buildGroqChatResponse({
+          recommendation: "review",
+          severity: "low",
+          reasons: ["Manual review."],
+          confidence: 0.5,
+        })
+      )
+      .mockResolvedValueOnce(
+        buildGroqChatResponse({
+          recommendation: "review",
+          severity: "low",
+          reasons: ["Manual review."],
+          confidence: 0.5,
+        })
+      );
+
+    await runWorkflow(noAtReport._id.toString());
+    await runWorkflow(crossingReport._id.toString());
+
+    const noAtPrompt = JSON.parse(
+      JSON.parse(fetchSpy.mock.calls[0][1].body).messages.find(
+        (m) => m.role === "user"
+      ).content
+    );
+    expect(noAtPrompt.reportReason).toBe("r".repeat(300));
+
+    const crossingPrompt = JSON.parse(
+      JSON.parse(fetchSpy.mock.calls[1][1].body).messages.find(
+        (m) => m.role === "user"
+      ).content
+    );
+    expect(crossingPrompt.reportReason.length).toBe(300);
+    expect(crossingPrompt.reportReason).not.toContain("victim");
+    expect(crossingPrompt.reportReason).not.toContain("example.org");
+    expect(crossingPrompt.reportReason).not.toContain("@");
+    expect(crossingPrompt.reportReason).toBe(`${"c".repeat(294)} [reda`);
+  });
+
+  it("forces review with truncated_content and null severity/confidence when message text exceeds 2000 chars", async () => {
+    const { reporter, reported } = await createUsers();
+    const message = await Message.create({
+      senderId: reported._id,
+      receiverId: reporter._id,
+      text: "x".repeat(2500),
+    });
+    const report = await Report.create({
+      reporter: reporter._id,
+      reportedUser: reported._id,
+      reportedMessage: message._id,
+      reason: "Very long message",
+    });
+
+    const fetchSpy = jest.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      buildGroqChatResponse({
+        recommendation: "dismiss",
+        severity: "low",
+        reasons: ["Model thought it was fine."],
+        confidence: 0.9,
+      })
+    );
+
+    const res = await runWorkflow(report._id.toString());
+
+    const promptData = JSON.parse(
+      JSON.parse(fetchSpy.mock.calls[0][1].body).messages.find(
+        (m) => m.role === "user"
+      ).content
+    );
+    expect(promptData.messageText.length).toBe(2000);
+
+    expect(res.result.status).toBe("ok");
+    expect(res.result.guardrailsApplied).toContain("truncated_content");
+    expect(res.result.recommendation.recommendation).toBe("review");
+    expect(res.result.recommendation.severity).toBeNull();
+    expect(res.result.recommendation.confidence).toBeNull();
+    expect(res.result.recommendation.reasons).not.toContain(
+      "Model thought it was fine."
+    );
+    expect(res.result.recommendation.reasons[0]).toMatch(/truncated/i);
+  });
 });
 
